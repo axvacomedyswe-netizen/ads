@@ -135,29 +135,36 @@ function iconPng(shape) {
   });
 }
 const emojiIds = {};
+const emojiNames = {};
 function E(name) {
-  const id = emojiIds[name] || emojiIds.info;
-  return id ? `<:pc_${name}:${id}>` : '';
+  const key = emojiIds[name] ? name : 'info';
+  return emojiIds[key] ? `<:${emojiNames[key] || `pc_${key}`}:${emojiIds[key]}>` : '';
 }
 /* Turns {car}, :car: or :pc_car: written in any text into the custom emoji */
 const emojify = (s) => String(s).replace(/(?<!<|<a)(?:\{(\w+)\}|:(\w+):)/g, (all, a, b) => {
   const name = (a || b).replace(/^pc_/, '');
   return Object.hasOwn(ICONS, name) && emojiIds[name] ? E(name) : all;
 });
+/* Every emoji used is one the bot owns, so it shows in text without any permissions. */
 async function loadEmojis(client) {
   const existing = await client.application.emojis.fetch();
+  const byName = (n) => existing.find((e) => e.name === n);
   for (const [name, shape] of Object.entries(ICONS)) {
-    const override = env(`EMOJI_${name.toUpperCase()}`).match(/\d{17,20}/)?.[0];
-    if (override) {
-      emojiIds[name] = override;
-      continue;
-    }
     try {
-      const found = existing.find((e) => e.name === `pc_${name}`)
-        || await client.application.emojis.create({ name: `pc_${name}`, attachment: iconPng(shape) });
-      emojiIds[name] = found.id;
+      const id = env(`EMOJI_${name.toUpperCase()}`).match(/\d{17,20}/)?.[0];
+      let emoji = id && existing.get(id);
+      if (id && !emoji) {
+        // A server emoji: copy its still picture into the bot's own emojis
+        const copy = `pc_${name}_${id.slice(-5)}`;
+        emoji = byName(copy) || await client.application.emojis.create({ name: copy, attachment: `https://cdn.discordapp.com/emojis/${id}.png?size=128` })
+          .catch((e) => console.warn(`EMOJI_${name.toUpperCase()} could not be copied (${e.message}). Using the default.`));
+      }
+      emoji ||= byName(`pc_${name}`) || await client.application.emojis.create({ name: `pc_${name}`, attachment: iconPng(shape) });
+      emojiIds[name] = emoji.id;
+      emojiNames[name] = emoji.name;
     } catch (e) { console.warn(`Emoji ${name}: ${e.message}`); }
   }
+  console.log(`Emojis ready: ${Object.keys(emojiIds).length}/${Object.keys(ICONS).length}`);
 }
 
 /* ---------- banners and footer ---------- */
