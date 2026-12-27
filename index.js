@@ -198,8 +198,13 @@ const cached = (k, fn) => (artCache[k] ||= fn());
 
 /* ---------- portfolio cover: the member's avatar inside the phone ---------- */
 async function portfolioCover(user) {
-  const template = path.join(__dirname, 'portfolio-cover.png');
-  if (!fs.existsSync(template)) throw new Error('portfolio-cover.png is missing next to index.js.');
+  const link = env('PORTFOLIO_COVER');
+  let template = path.join(__dirname, 'portfolio-cover.png');
+  if (link) {
+    const got = await fetch(link, { signal: AbortSignal.timeout(8000) });
+    if (!got.ok || !/^image\//.test(got.headers.get('content-type') || '')) throw new Error('PORTFOLIO_COVER is not a direct image link.');
+    template = Buffer.from(await got.arrayBuffer());
+  } else if (!fs.existsSync(template)) throw new Error('Set PORTFOLIO_COVER to the cover image link, or add portfolio-cover.png.');
   const sharp = require('sharp');
   const res = await fetch(user.displayAvatarURL({ extension: 'png', size: 512, forceStatic: true }), { signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error('I could not download your avatar.');
