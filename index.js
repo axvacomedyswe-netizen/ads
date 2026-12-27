@@ -14,7 +14,8 @@ const {
 } = require('discord.js');
 
 /* ========================= CONFIG ========================= */
-const env = (k, d = '') => (process.env[k] ?? '').trim() || d;
+// Also handles hosts (e.g. Railway) that keep the quotes or a literal \n in a value
+const env = (k, d = '') => (process.env[k] ?? '').trim().replace(/^"([\s\S]*)"$/, '$1').replace(/\\n/g, '\n') || d;
 const num = (k, d) => (Number.isFinite(Number(env(k, 'x'))) ? Number(env(k)) : d);
 const list = (k, d = '', sep = ',') => env(k, d).split(sep).map((s) => s.trim()).filter(Boolean);
 const BRAND = env('BRAND_NAME', 'Prism Customs');
@@ -37,7 +38,7 @@ const PERKS = Array.from({ length: 20 }, (_, i) => env(`PERK_${i + 1}`)).filter(
 });
 
 /* ========================= STORAGE ========================= */
-const DB_FILE = path.join(__dirname, 'data.json');
+const DB_FILE = path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH || __dirname, 'data.json');
 const blank = () => ({
   links: {}, pending: {}, tickets: {}, ticketCount: 0, warns: {}, cases: [], tempbans: [],
   giveaways: {}, suggestions: {}, portfolios: {}, lockdown: {}, status: {}, claims: {}, apps: {},
@@ -138,11 +139,19 @@ function E(name) {
   const id = emojiIds[name] || emojiIds.info;
   return id ? `<:pc_${name}:${id}>` : '';
 }
+/* Turns {car}, :car: or :pc_car: written in any text into the custom emoji */
+const emojify = (s) => String(s).replace(/(?<!<|<a)(?:\{(\w+)\}|:(\w+):)/g, (all, a, b) => {
+  const name = (a || b).replace(/^pc_/, '');
+  return Object.hasOwn(ICONS, name) && emojiIds[name] ? E(name) : all;
+});
 async function loadEmojis(client) {
   const existing = await client.application.emojis.fetch();
   for (const [name, shape] of Object.entries(ICONS)) {
     const override = env(`EMOJI_${name.toUpperCase()}`).match(/\d{17,20}/)?.[0];
-    if (override) { emojiIds[name] = override; continue; }
+    if (override) {
+      emojiIds[name] = override;
+      continue;
+    }
     try {
       const found = existing.find((e) => e.name === `pc_${name}`)
         || await client.application.emojis.create({ name: `pc_${name}`, attachment: iconPng(shape) });
@@ -181,7 +190,7 @@ const artCache = {};
 const cached = (k, fn) => (artCache[k] ||= fn());
 
 /* ========================= UI HELPERS ========================= */
-const text = (s) => new TextDisplayBuilder().setContent(String(s).slice(0, 3900));
+const text = (s) => new TextDisplayBuilder().setContent(emojify(s).slice(0, 3900));
 const sep = () => new SeparatorBuilder().setDivider(true);
 const gallery = (url) => new MediaGalleryBuilder().addItems({ media: { url } });
 const row = (...c) => new ActionRowBuilder().addComponents(...c);
@@ -206,13 +215,16 @@ function panel(key, title, parts) {
   const image = (envKey, name, make) => {
     const url = env(envKey);
     if (url) return url;
-    files.push(new AttachmentBuilder(cached(name, make), { name }));
+    const local = path.join(__dirname, name); // your own image next to index.js wins
+    files.push(new AttachmentBuilder(fs.existsSync(local) ? local : cached(name, make), { name }));
     return `attachment://${name}`;
   };
   const c = new ContainerBuilder();
   c.addMediaGalleryComponents(gallery(image(`BANNER_${key.toUpperCase()}`, `banner-${key}.png`, () => art(1200, 280, title))));
   c.addSeparatorComponents(sep());
-  c.addTextDisplayComponents(text(`## ${title}`));
+  const icon = { services: 'cart', dashboard: 'globe', verify: 'shield', courses: 'book', market: 'star', packages: 'box', designer: 'palette',
+    ticket: 'chat', userinfo: 'users', giveaway: 'gift', suggestion: 'bulb', portfolio: 'image', ad: 'horn' }[key];
+  c.addTextDisplayComponents(text(`## ${E(icon)} ${title}`));
   for (const p of parts.filter(Boolean)) {
     if (p instanceof TextDisplayBuilder) c.addTextDisplayComponents(p);
     else if (p instanceof SectionBuilder) c.addSectionComponents(p);
@@ -759,7 +771,7 @@ cmd('channelinfo', 'Channel details', null, [], async (i) => {
   await say(i, `<#${i.channelId}>\nID: ${i.channelId}\nCreated: ${ts(i.channel.createdTimestamp, 'D')}`, 'info');
 });
 cmd('help', 'List commands', null, [], async (i) => {
-  await say(i, `**Slash commands**\n${[...commands.keys()].map((n) => `\`/${n}\``).join(' ')}\n\n**Staff prefix commands**\n${[...Object.keys(PANELS), 'say', 'dm', 'userinfo'].map((n) => `\`${PREFIX}${n}\``).join(' ')}`, 'book');
+  await say(i, `**Slash commands**\n${[...commands.keys()].map((n) => `\`/${n}\``).join(' ')}\n\n**Staff prefix commands**\n${[...Object.keys(PANELS), 'say', 'dm', 'userinfo', 'testwelcome'].map((n) => `\`${PREFIX}${n}\``).join(' ')}`, 'book');
 });
 cmd('orderstatus', 'Set a service status', P.ManageGuild, [['String', 'service', 'Service', true, SERVICES.map((s) => s.key)],
   ['String', 'status', 'Status', true, ['Open', 'Delayed', 'Closed']]], async (i) => {
@@ -1068,6 +1080,13 @@ client.on(Events.MessageCreate, async (m) => {
       const user = await client.users.fetch(id).catch(() => null);
       return void await (user ? m.channel.send(await userCard(m.guild, user)) : note('User not found.'));
     }
+    if (name === 'testwelcome') {
+      if (!isStaff(m.member) || cooling(`tw:${m.author.id}`, 5)) return;
+      try {
+        const ch = await sendWelcome(m.member);
+        return void await note(`Test welcome sent in <#${ch.id}>.`);
+      } catch (e) { return void await note(`Welcome failed: ${clean(e.message)}`); }
+    }
     const isPanel = Object.hasOwn(PANELS, name);
     if (!isPanel && name !== 'say' && name !== 'dm') return;
     if (!isStaff(m.member)) return;
@@ -1078,7 +1097,7 @@ client.on(Events.MessageCreate, async (m) => {
     const files = [...m.attachments.values()].map((a) => ({ attachment: a.url, name: a.name }));
     if (name === 'say') {
       if (!rest && !files.length) return void await note(`Use ${PREFIX}say message`);
-      await m.channel.send({ content: rest || undefined, files, allowedMentions: { parse: m.member.permissions.has(P.MentionEveryone) ? ['everyone', 'roles', 'users'] : ['users'] } });
+      await m.channel.send({ content: emojify(rest).slice(0, 2000) || undefined, files, allowedMentions: { parse: m.member.permissions.has(P.MentionEveryone) ? ['everyone', 'roles', 'users'] : ['users'] } });
       await log(m.guild, `${E('chat')} <@${m.author.id}> used say in <#${m.channelId}>:\n${clean(rest)}`);
       return void await m.delete().catch(() => {});
     }
@@ -1087,26 +1106,35 @@ client.on(Events.MessageCreate, async (m) => {
     if (cooling(`dm:${m.author.id}`, 3)) return void await note('Slow down a little.');
     const target = await m.guild.members.fetch(dm[1]).catch(() => null);
     if (!target) return void await note('That user is not in the server.');
-    try { await target.send({ content: dm[2] || undefined, files }); } catch { return void await note('Their DMs are closed.'); }
+    try { await target.send({ content: emojify(dm[2]).slice(0, 2000) || undefined, files }); } catch { return void await note('Their DMs are closed.'); }
     await log(m.guild, `${E('chat')} <@${m.author.id}> DMed <@${target.id}>:\n${clean(dm[2])}`);
     await m.react(emojiIds.check || '✅').catch(() => {});
   } catch (e) { console.error(e); }
 });
 
+/* Posts the welcome message. Throws a readable reason if it cannot. */
+async function sendWelcome(member) {
+  const id = env('WELCOME_CHANNEL_ID').match(/\d{17,20}/)?.[0];
+  if (!id) throw new Error('WELCOME_CHANNEL_ID is empty or not a channel ID.');
+  const ch = await channel(member.guild, id);
+  if (!ch) throw new Error(`I cannot find or see channel ${id}. Check the ID and my permissions.`);
+  if (!ch.isTextBased()) throw new Error('The welcome channel must be a text channel.');
+  const need = [P.ViewChannel, P.SendMessages, P.AttachFiles];
+  if (!ch.permissionsFor(member.guild.members.me)?.has(need)) throw new Error('I need View Channel, Send Messages and Attach Files in the welcome channel.');
+  const extra = env('WELCOME_GIVEAWAY_CHANNEL_ID');
+  const url = env('DASHBOARD_URL');
+  const p = card(`${E('star')} Welcome <@${member.id}> to **${BRAND}** Check out our options or order now via the dashboard below!`
+    + (extra ? `\n${E('gift')} Check out our giveaways: <#${extra}>` : ''),
+  row(btn(String(member.guild.memberCount), 'wl:count', { icon: 'globe', disabled: true }),
+    ...(/^https?:\/\/\S+$/.test(url) ? [btn('Dashboard', null, { url })] : [])));
+  p.allowedMentions = { users: [member.id] };
+  await ch.send(p);
+  return ch;
+}
 client.on(Events.GuildMemberAdd, async (member) => {
-  try {
-    if (member.guild.id !== GUILD_ID || member.user.bot) return;
-    const ch = await channel(member.guild, env('WELCOME_CHANNEL_ID'));
-    if (!ch) return;
-    const extra = env('WELCOME_GIVEAWAY_CHANNEL_ID');
-    const p = card(`Welcome <@${member.id}> to **${BRAND}** Check out our options or order now via the dashboard below!`
-      + (extra ? `\nCheck out our giveaways: <#${extra}>` : ''),
-    row(btn(String(member.guild.memberCount), 'wl:count', { icon: 'globe', disabled: true }),
-      ...(env('DASHBOARD_URL') ? [btn('Dashboard', null, { url: env('DASHBOARD_URL') })] : [])));
-    p.allowedMentions = { users: [member.id] };
-    await ch.send(p);
-    if (env('MEMBER_ROLE_ID')) await member.roles.add(env('MEMBER_ROLE_ID'));
-  } catch (e) { console.warn('Welcome:', e.message); }
+  if (member.guild.id !== GUILD_ID || member.user.bot) return;
+  try { await sendWelcome(member); } catch (e) { console.warn('Welcome:', e.message); }
+  if (env('MEMBER_ROLE_ID')) await member.roles.add(env('MEMBER_ROLE_ID')).catch((e) => console.warn('Member role:', e.message));
 });
 
 /* ---------- status + timers ---------- */
@@ -1154,4 +1182,4 @@ if (require.main === module) {
   }
   client.login(env('DISCORD_TOKEN'));
 }
-module.exports = { PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
+module.exports = { emojify, PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
