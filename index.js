@@ -196,6 +196,23 @@ function art(w, h, title) {
 const artCache = {};
 const cached = (k, fn) => (artCache[k] ||= fn());
 
+/* ---------- portfolio cover: the member's avatar inside the phone ---------- */
+async function portfolioCover(user) {
+  const template = path.join(__dirname, 'portfolio-cover.png');
+  if (!fs.existsSync(template)) throw new Error('portfolio-cover.png is missing next to index.js.');
+  const sharp = require('sharp');
+  const res = await fetch(user.displayAvatarURL({ extension: 'png', size: 512, forceStatic: true }), { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error('I could not download your avatar.');
+  const avatar = Buffer.from(await res.arrayBuffer());
+  const backdrop = await sharp(avatar).resize(680, 680).blur(30).modulate({ brightness: 0.6 }).png().toBuffer();
+  const tilted = await sharp(avatar).resize(410, 410).ensureAlpha().rotate(9, { background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer({ resolveWithObject: true });
+  return sharp({ create: { width: 1280, height: 680, channels: 4, background: '#111114' } }).composite([
+    { input: backdrop, left: 600, top: 0 },
+    { input: tilted.data, left: Math.round(965 - tilted.info.width / 2), top: Math.round(402 - tilted.info.height / 2) },
+    { input: template, left: 0, top: 0 },
+  ]).png().toBuffer();
+}
+
 /* ========================= UI HELPERS ========================= */
 const text = (s) => new TextDisplayBuilder().setContent(emojify(s).slice(0, 3900));
 const sep = () => new SeparatorBuilder().setDivider(true);
@@ -842,7 +859,7 @@ cmd('suggestion', 'Approve or deny a suggestion', P.ManageGuild, [['String', 'me
   await msg.edit({ ...suggestionView(s), attachments: [] });
   await say(i, 'Updated.', 'check');
 });
-cmd('portfolio', 'Create your portfolio post', null, [['String', 'name', 'Portfolio name']], async (i) => {
+cmd('portfolio', 'Create your portfolio post', null, [['String', 'services', 'What you design, e.g. Clothing, Liveries', true]], async (i) => {
   const role = env('PORTFOLIO_ROLE_ID');
   if (role && !i.member.roles.cache.has(role) && !isStaff(i.member)) throw new Error('You need the designer role.');
   const forum = await channel(i.guild, env('PORTFOLIO_FORUM_ID'));
@@ -850,19 +867,18 @@ cmd('portfolio', 'Create your portfolio post', null, [['String', 'name', 'Portfo
   const old = Object.entries(db.portfolios).find(([, u]) => u === i.user.id);
   if (old && await channel(i.guild, old[0])) return say(i, `You already have one: <#${old[0]}>`, 'warn');
   if (cooling(`pf:${i.user.id}`, 30)) throw new Error('Please wait a moment.');
-  const p = panel('portfolio', 'Portfolio', [
-    text(`${E('image')} Portfolio of <@${i.user.id}>\nOnly the owner can post, and only images (no text).`),
-    env('PORTFOLIO_LOGO_URL') ? gallery(env('PORTFOLIO_LOGO_URL')) : null,
-  ]);
-  if (!env('PORTFOLIO_LOGO_URL') && fs.existsSync(path.join(__dirname, 'logo.png'))) {
-    p.files.push(new AttachmentBuilder(path.join(__dirname, 'logo.png'), { name: 'logo.png' }));
-    p.components[0].spliceComponents(p.components[0].components.length - 2, 0, gallery('attachment://logo.png'));
-  }
+  const cover = new AttachmentBuilder(await portfolioCover(i.user), { name: 'cover.png' });
   const thread = await forum.threads.create({
-    name: (i.options.getString('name') || `${i.user.username}'s portfolio`).slice(0, 100),
-    message: p, appliedTags: forum.availableTags.length && forum.flags.has(16) ? [forum.availableTags[0].id] : [],
+    name: `${i.user.username}'s Portfolio`.slice(0, 100),
+    message: { components: [gallery('attachment://cover.png')], files: [cover], flags: MessageFlags.IsComponentsV2 },
+    appliedTags: forum.availableTags.length && forum.flags.has(16) ? [forum.availableTags[0].id] : [],
   });
   db.portfolios[thread.id] = i.user.id; save();
+  const c = new ContainerBuilder()
+    .addTextDisplayComponents(text(`## ${E('image')} Designer Portfolio`))
+    .addSeparatorComponents(sep())
+    .addTextDisplayComponents(text(`This portfolio belongs to <@${i.user.id}>. All images featured in this portfolio are the property of the designer and may not be reproduced, copied or used in any form without prior permission.\n\n**Services:** ${clean(i.options.getString('services').slice(0, 200))}`));
+  await thread.send({ components: [c], flags: MessageFlags.IsComponentsV2, allowedMentions: { users: [i.user.id] } });
   await say(i, `Created: <#${thread.id}>. Post your images there.`, 'check');
 });
 cmd('paid-ad', 'Post a paid advertisement', null, [['String', 'text', 'Your advertisement', true]], async (i) => {
@@ -1170,4 +1186,4 @@ if (require.main === module) {
   }
   client.login(env('DISCORD_TOKEN'));
 }
-module.exports = { emojify, PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
+module.exports = { portfolioCover, emojify, PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
