@@ -298,7 +298,7 @@ const PANELS = {
     ]),
   ]),
   verifypanel: () => panel('verify', 'Verification', [
-    text(env('VERIFY_TEXT', 'Link your Roblox account to unlock the server. We never ask for your password or cookie.')),
+    text(env('VERIFY_TEXT', 'Press Link Roblox and enter your username. We never ask for your password or cookie.')),
     row(btn('Link Roblox', 'rbx:start', { style: ButtonStyle.Primary, icon: 'link' }), btn('My Account', 'rbx:me', { icon: 'users' }),
       btn('Unlink', 'rbx:unlink', { icon: 'cross' })),
   ]),
@@ -396,7 +396,6 @@ async function rbx(url, options = {}) {
   if (!res.ok) throw new Error(`Roblox returned ${res.status}`);
   return res.json();
 }
-const WORDS = 'apple river cloud tiger maple stone ocean comet lemon panda forest rocket silver garden planet violet'.split(' ');
 async function userCard(guild, user) {
   const member = await guild.members.fetch(user.id).catch(() => null);
   const link = db.links[user.id];
@@ -757,6 +756,15 @@ cmd('unlockdown', 'Undo the lockdown', P.Administrator, [], async (i) => {
 });
 
 /* ========================= GENERAL COMMANDS ========================= */
+cmd('unlink', 'Remove a user\'s Roblox link', P.ManageRoles, [U], async (i) => {
+  const u = i.options.getUser('user');
+  if (!db.links[u.id]) throw new Error('That user has no linked account.');
+  delete db.links[u.id]; save();
+  const m = await i.guild.members.fetch(u.id).catch(() => null);
+  if (env('VERIFIED_ROLE_ID')) await m?.roles.remove(env('VERIFIED_ROLE_ID')).catch(() => {});
+  await log(i.guild, `${E('cross')} <@${i.user.id}> unlinked <@${u.id}>.`);
+  await say(i, 'Unlinked.', 'check');
+});
 cmd('userinfo', 'Discord and Roblox info', null, [['User', 'user', 'User']], async (i) => {
   await i.editReply(await userCard(i.guild, i.options.getUser('user') || i.user));
 });
@@ -913,16 +921,6 @@ const handlers = {
       if (env('VERIFIED_ROLE_ID')) await i.member.roles.remove(env('VERIFIED_ROLE_ID')).catch(() => {});
       return say(i, 'Account unlinked.', 'check');
     }
-    const p = db.pending[i.user.id];
-    if (!p || p.expires < Date.now()) return say(i, 'That code expired. Start again.', 'warn');
-    if (cooling(`check:${i.user.id}`, 8)) return say(i, 'Wait a few seconds.', 'warn');
-    const profile = await rbx(`https://users.roblox.com/v1/users/${p.id}`);
-    if (!String(profile.description).toLowerCase().includes(p.code)) return say(i, 'I cannot see the code in your About section yet.', 'cross');
-    if (Object.entries(db.links).some(([d, l]) => l.id === p.id && d !== i.user.id)) return say(i, 'That Roblox account is linked to someone else.', 'cross');
-    db.links[i.user.id] = { id: p.id, name: profile.name, at: Date.now() };
-    delete db.pending[i.user.id]; save();
-    if (env('VERIFIED_ROLE_ID')) await i.member.roles.add(env('VERIFIED_ROLE_ID')).catch(() => {});
-    return say(i, `Linked to **${clean(profile.name)}**. You can now remove the code.`, 'check');
   },
   async app(i, [kind]) {
     if (kind === 'packer') return packerInterview(i);
@@ -946,27 +944,8 @@ const handlers = {
   async perk(i, [what, key]) {
     if (what === 'view') return info(i, 'Perks', PERKS.map((p) => `${E('star')} **${p.name}** (${price(p.cost)}): ${p.desc}`).join('\n') || 'No perks yet.');
     if (what === 'buy') return openTicket(i, 'perk', `I want to buy **${PERKS[key]?.name}** for ${price(PERKS[key]?.cost)}.`);
-    await i.deferReply({ flags: MessageFlags.Ephemeral });
     const link = db.links[i.user.id];
-    if (!link) return say(i, 'Link your Roblox account in verification first.', 'link');
-    if (cooling(`claim:${i.user.id}`, 20)) return say(i, 'Wait a few seconds.', 'warn');
-    if (!PERKS.some((x) => x.gamepass && x.role)) return openTicket(i, 'perk', 'I want to claim a purchase. Please verify it.');
-    const got = [];
-    let unsure = false;
-    for (const p of PERKS.filter((x) => x.gamepass && x.role)) {
-      const claim = `${link.id}:${p.gamepass}`;
-      if (db.claims[claim] && db.claims[claim] !== i.user.id) continue;
-      try {
-        const owned = await rbx(`https://inventory.roblox.com/v1/users/${link.id}/items/GamePass/${encodeURIComponent(p.gamepass)}/is-owned`);
-        if (owned !== true) continue;
-        await i.member.roles.add(p.role);
-        db.claims[claim] = i.user.id; got.push(p.name);
-      } catch { unsure = true; }
-    }
-    save();
-    if (got.length) return say(i, `Delivered: **${got.join(', ')}**. Thank you!`, 'check');
-    if (unsure) return openTicket(i, 'perk', 'I want to claim a purchase. The automatic check failed, please verify it.');
-    return say(i, 'No new purchase found. Make sure your Roblox inventory is public.', 'cross');
+    return openTicket(i, 'perk', `I want to claim a purchase. ${link ? `Linked Roblox: **${clean(link.name)}** (${link.id}).` : 'No Roblox account linked.'} Staff: ask for proof of purchase.`);
   },
   async tk(i, [what]) {
     const t = db.tickets[i.channelId];
@@ -1013,10 +992,12 @@ async function onModal(i) {
     const found = await rbx('https://users.roblox.com/v1/usernames/users', { method: 'POST', body: JSON.stringify({ usernames: [name], excludeBannedUsers: true }) });
     const user = found.data?.[0];
     if (!user) return say(i, 'No Roblox user with that name.', 'cross');
-    const code = Array.from({ length: 6 }, () => WORDS[crypto.randomInt(WORDS.length)]).join(' ');
-    db.pending[i.user.id] = { id: user.id, code, expires: Date.now() + 6e5 }; save();
-    return say(i, `Put these words in the **About** section of **${clean(user.name)}**, then press Check (10 minutes):\n\`${code}\``, 'link',
-      row(btn('Check', 'rbx:check', { style: ButtonStyle.Success, icon: 'check' }), btn('Open Profile', null, { url: `https://www.roblox.com/users/${user.id}/profile` })));
+    if (db.links[i.user.id]) return say(i, 'You are already linked. Unlink first.', 'warn');
+    if (Object.entries(db.links).some(([d, l]) => l.id === user.id && d !== i.user.id)) return say(i, 'That Roblox account is already linked to someone else. Ask staff for help.', 'cross');
+    db.links[i.user.id] = { id: user.id, name: user.name, at: Date.now() }; save();
+    if (env('VERIFIED_ROLE_ID')) await i.member.roles.add(env('VERIFIED_ROLE_ID')).catch((e) => console.warn('Verified role:', e.message));
+    await log(i.guild, `${E('link')} <@${i.user.id}> linked Roblox **${clean(user.name)}** (${user.id}).`);
+    return say(i, `Linked to **${clean(user.name)}**. Check it with \`${PREFIX}userinfo\`.`, 'check');
   }
   if (i.customId === 'm:designer') {
     if (cooling(`app:designer:${i.user.id}`, num('APPLICATION_COOLDOWN', 600))) return say(i, 'Please wait before applying again.', 'warn');
