@@ -10,7 +10,7 @@ const {
   PermissionFlagsBits: P, SlashCommandBuilder, AttachmentBuilder, ContainerBuilder,
   TextDisplayBuilder, SectionBuilder, SeparatorBuilder, MediaGalleryBuilder, ActionRowBuilder,
   ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder,
-  TextInputStyle, LabelBuilder, FileUploadBuilder, escapeMarkdown,
+  TextInputStyle, LabelBuilder, FileUploadBuilder, ThumbnailBuilder, escapeMarkdown,
 } = require('discord.js');
 
 /* ========================= CONFIG ========================= */
@@ -247,7 +247,7 @@ function panel(key, title, parts) {
   c.addMediaGalleryComponents(gallery(image(`BANNER_${key.toUpperCase()}`, `banner-${key}.png`, () => art(1200, 280, title))));
   c.addSeparatorComponents(sep());
   const icon = { services: 'cart', dashboard: 'globe', verify: 'shield', courses: 'book', market: 'star', packages: 'box', designer: 'palette',
-    ticket: 'chat', userinfo: 'users', giveaway: 'gift', suggestion: 'bulb', portfolio: 'image', ad: 'horn' }[key];
+    ticket: 'chat', userinfo: 'users', giveaway: 'gift', suggestion: 'bulb', portfolio: 'image', ad: 'horn', affiliates: 'link' }[key];
   c.addTextDisplayComponents(text(`## ${E(icon)} ${title}`));
   for (const p of parts.filter(Boolean)) {
     if (p instanceof TextDisplayBuilder) c.addTextDisplayComponents(p);
@@ -347,6 +347,31 @@ const PANELS = {
     text(`${E('palette')} You keep **${env('DESIGNER_CUT', '70%')}** of each order you complete.`),
     row(btn('Apply Now', 'app:designer', { style: ButtonStyle.Primary, icon: 'palette' })),
   ]),
+};
+
+/* ---------- affiliates: AFFILIATE_1=Name|InviteLink|Logo|Description ---------- */
+PANELS.affiliatepanel = () => {
+  const partners = Array.from({ length: 5 }, (_, i) => env(`AFFILIATE_${i + 1}`)).filter(Boolean).map((line) => {
+    const [name, invite, logo, ...desc] = line.split('|').map((x) => x.trim());
+    return { name: name || 'Partner', invite, logo, desc: desc.join(' ').slice(0, 500) };
+  });
+  const files = [];
+  const parts = [text(env('AFFILIATES_TEXT', `Welcome to **${BRAND}** affiliations. Meet the communities we partner with below. We recommend checking them out! Want to partner with us? Open a support ticket.`))];
+  for (const [n, a] of partners.entries()) {
+    const body = text(`## ${a.name}\n${a.desc}`);
+    let image = /^https?:\/\/\S+$/.test(a.logo) ? a.logo : null;
+    const local = a.logo ? path.join(__dirname, path.basename(a.logo)) : '';
+    if (!image && /\.(png|jpe?g|gif|webp)$/i.test(local) && fs.existsSync(local)) {
+      const file = `affiliate${n}${path.extname(local).toLowerCase()}`;
+      files.push(new AttachmentBuilder(local, { name: file }));
+      image = `attachment://${file}`;
+    }
+    parts.push(sep(), image ? new SectionBuilder().addTextDisplayComponents(body).setThumbnailAccessory(new ThumbnailBuilder().setURL(image)) : body);
+    if (/^https:\/\/(discord\.gg|discord\.com\/invite)\/\S+$/.test(a.invite)) parts.push(row(btn(`${a.name} - Join`, null, { url: a.invite, icon: 'link' })));
+  }
+  const p = panel('affiliates', `${BRAND} Affiliates`, parts);
+  p.files.push(...files);
+  return p;
 };
 
 /* ========================= TICKETS ========================= */
@@ -868,9 +893,17 @@ cmd('portfolio', 'Create your portfolio post', null, [['String', 'services', 'Wh
   if (old && await channel(i.guild, old[0])) return say(i, `You already have one: <#${old[0]}>`, 'warn');
   if (cooling(`pf:${i.user.id}`, 30)) throw new Error('Please wait a moment.');
   const cover = new AttachmentBuilder(await portfolioCover(i.user), { name: 'cover.png' });
+  // Optional banner above the cover: BANNER_PORTFOLIO link, or banner-portfolio.png next to index.js
+  const files = [cover];
+  let banner = env('BANNER_PORTFOLIO');
+  const local = path.join(__dirname, 'banner-portfolio.png');
+  if (!banner && fs.existsSync(local)) {
+    files.push(new AttachmentBuilder(local, { name: 'banner-portfolio.png' }));
+    banner = 'attachment://banner-portfolio.png';
+  }
   const thread = await forum.threads.create({
     name: `${i.user.username}'s Portfolio`.slice(0, 100),
-    message: { components: [gallery('attachment://cover.png')], files: [cover], flags: MessageFlags.IsComponentsV2 },
+    message: { components: [...(banner ? [gallery(banner)] : []), gallery('attachment://cover.png')], files, flags: MessageFlags.IsComponentsV2 },
     appliedTags: forum.availableTags.length && forum.flags.has(16) ? [forum.availableTags[0].id] : [],
   });
   db.portfolios[thread.id] = i.user.id; save();
