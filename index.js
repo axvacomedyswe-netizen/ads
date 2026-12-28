@@ -41,7 +41,7 @@ const PERKS = Array.from({ length: 20 }, (_, i) => env(`PERK_${i + 1}`)).filter(
 const DB_FILE = path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH || __dirname, 'data.json');
 const blank = () => ({
   links: {}, pending: {}, tickets: {}, ticketCount: 0, warns: {}, cases: [], tempbans: [],
-  giveaways: {}, suggestions: {}, portfolios: {}, lockdown: {}, status: {}, claims: {}, apps: {},
+  giveaways: {}, suggestions: {}, portfolios: {}, records: {}, lockdown: {}, status: {}, claims: {}, apps: {},
 });
 let db = blank();
 try {
@@ -226,7 +226,7 @@ const row = (...c) => new ActionRowBuilder().addComponents(...c);
 function btn(label, id, { style = ButtonStyle.Secondary, icon, url, disabled } = {}) {
   const b = new ButtonBuilder().setStyle(url ? ButtonStyle.Link : style).setDisabled(!!disabled);
   if (label) b.setLabel(label.slice(0, 80));
-  if (url) b.setURL(url); else b.setCustomId(id);
+  if (url) b.setURL(/^(https?|discord):\/\//.test(url) ? url : `https://${url.replace(/\s/g, '')}`); else b.setCustomId(id);
   if (icon && emojiIds[icon]) b.setEmoji({ id: emojiIds[icon] });
   return b;
 }
@@ -243,7 +243,8 @@ function panel(key, title, parts) {
   const files = [];
   const image = (envKey, name, make) => {
     const url = env(envKey);
-    if (url) return url;
+    if (/^https?:\/\/\S+$/.test(url)) return url;
+    if (url) console.warn(`${envKey} is not a link, using the built-in image.`);
     const local = path.join(__dirname, name); // your own image next to index.js wins
     files.push(new AttachmentBuilder(fs.existsSync(local) ? local : cached(name, make), { name }));
     return `attachment://${name}`;
@@ -273,8 +274,8 @@ function card(body, ...rows) {
 const secret = (payload) => ({ ...payload, flags: payload.flags | MessageFlags.Ephemeral });
 async function say(i, body, icon = 'info', ...rows) {
   const p = card(`${E(icon)} ${body}`, ...rows);
-  if (i.deferred) return i.editReply(p);
-  if (i.replied) return i.followUp(secret(p));
+  if (i.deferred && i.ephemeral !== null) return i.editReply(p); // our own deferred reply
+  if (i.deferred || i.replied) return i.followUp(secret(p));
   return i.reply(secret(p));
 }
 const channel = async (guild, id) => (id ? guild.channels.fetch(id).catch(() => null) : null);
@@ -802,6 +803,73 @@ cmd('unlockdown', 'Undo the lockdown', P.Administrator, [], async (i) => {
   await say(i, `Unlocked ${ids.length} channels.`, 'check');
 });
 
+/* ========================= STAFF INFRACTIONS AND PROMOTIONS ========================= */
+const ids = (k) => list(k).filter((x) => /^\d{17,20}$/.test(x));
+function recordView(r) {
+  const infraction = r.kind === 'infraction';
+  const lines = [`**Member:** <@${r.user}> (${clean(r.tag)})`,
+    infraction ? `**Type:** ${r.type}` : `**New Rank:** <@&${r.role}>${r.oldRole ? `\n**Previous Rank:** <@&${r.oldRole}>` : ''}`,
+    `**Action Taken:** ${r.action}`, `**Reason:** ${clean(r.reason)}`,
+    infraction ? `**Appealable:** ${r.appealable ? 'Yes' : 'No'}` : null,
+    `**Notes:** ${clean(r.notes || 'None')}`, `**Issued By:** <@${r.by}>`, `**ID:** \`${r.id}\``,
+    r.revokedBy ? `\n${E('cross')} **Revoked by** <@${r.revokedBy}>` : null].filter(Boolean);
+  const c = new ContainerBuilder()
+    .addTextDisplayComponents(text(`## ${E(infraction ? 'warn' : 'up')} ${infraction ? 'Staff Infraction' : 'Staff Promotion'}`))
+    .addSeparatorComponents(sep())
+    .addTextDisplayComponents(text(lines.join('\n')));
+  const revoke = btn(r.revokedBy ? 'Revoked' : `Revoke ${infraction ? 'Infraction' : 'Promotion'}`, `rec:${r.id}`, { style: ButtonStyle.Danger, disabled: !!r.revokedBy });
+  return { components: [c, row(revoke)], flags: MessageFlags.IsComponentsV2, allowedMentions: { users: [r.user] } };
+}
+function recordId() {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let id;
+  do id = Array.from({ length: 6 }, () => abc[crypto.randomInt(abc.length)]).join(''); while (db.records[id]);
+  return id;
+}
+async function postRecord(i, r) {
+  const ch = await channel(i.guild, env(`${r.kind.toUpperCase()}_CHANNEL_ID`)) || i.channel;
+  db.records[r.id] = r; save();
+  const msg = await ch.send(recordView(r));
+  await msg.startThread({ name: `${r.kind === 'infraction' ? 'Infraction' : 'Promotion'}: ${r.id}` }).catch((e) => console.warn('Thread:', e.message));
+  await say(i, `Posted in <#${ch.id}> (ID \`${r.id}\`).`, 'check');
+}
+cmd('infraction', 'Issue a staff infraction', P.ManageRoles, [U,
+  ['String', 'type', 'Type', true, ['Warning', 'Strike', 'Suspension', 'Demotion', 'Termination', 'Retirement']],
+  ['String', 'reason', 'Reason', true], ['Boolean', 'appealable', 'Can it be appealed?'], ['String', 'notes', 'Notes'],
+  ['Role', 'remove', 'Extra role to remove (for demotions)']], async (i) => {
+  const m = await member(i);
+  const type = i.options.getString('type');
+  const extra = i.options.getRole('remove');
+  if (extra) safeRole(i, extra);
+  const leaving = ['Termination', 'Retirement', 'Suspension'].includes(type);
+  const removable = (id) => m.roles.cache.has(id) && m.roles.cache.get(id).editable;
+  const removed = [...new Set([...(leaving ? ids('INFRACTION_REMOVE_ROLE_IDS') : []), ...(extra ? [extra.id] : [])])].filter(removable);
+  const addId = type === 'Suspension' ? env('SUSPENDED_ROLE_ID') : leaving ? env('FORMER_STAFF_ROLE_ID') : '';
+  const add = addId && !m.roles.cache.has(addId) ? safeRole(i, i.guild.roles.cache.get(addId) || { id: i.guild.id, managed: true }) : null;
+  if (removed.length) await m.roles.remove(removed);
+  if (add) await m.roles.add(add);
+  const action = [removed.length ? `Removed ${removed.length} staff role(s).` : '', add ? `Assigned <@&${add.id}>.` : ''].filter(Boolean).join('\n') || 'Recorded on file.';
+  const r = { id: recordId(), kind: 'infraction', user: m.id, tag: m.user.username, type, action, removed, added: add?.id || null,
+    reason: why(i), appealable: i.options.getBoolean('appealable') ?? true, notes: i.options.getString('notes')?.slice(0, 500), by: i.user.id };
+  await m.send(card(`${E('warn')} You received a staff infraction (**${type}**) in ${clean(i.guild.name)}.\nReason: ${clean(r.reason)}`)).catch(() => {});
+  await postRecord(i, r);
+});
+cmd('promotion', 'Promote a staff member', P.ManageRoles, [U, ['Role', 'rank', 'New rank role', true], ['String', 'reason', 'Reason', true],
+  ['Role', 'old', 'Previous rank role to remove'], ['String', 'notes', 'Notes']], async (i) => {
+  const m = await member(i);
+  const role = safeRole(i, i.options.getRole('rank'));
+  const old = i.options.getRole('old');
+  if (old) safeRole(i, old);
+  if (m.roles.cache.has(role.id)) throw new Error('They already have that rank.');
+  const removed = old && m.roles.cache.has(old.id) ? [old.id] : [];
+  await m.roles.add(role);
+  if (removed.length) await m.roles.remove(removed);
+  const r = { id: recordId(), kind: 'promotion', user: m.id, tag: m.user.username, role: role.id, oldRole: removed[0], removed, added: role.id,
+    action: `Assigned <@&${role.id}>.${removed.length ? `\nRemoved <@&${old.id}>.` : ''}`, reason: why(i), notes: i.options.getString('notes')?.slice(0, 500), by: i.user.id };
+  await m.send(card(`${E('up')} Congratulations! You were promoted in ${clean(i.guild.name)}.`)).catch(() => {});
+  await postRecord(i, r);
+});
+
 /* ========================= GENERAL COMMANDS ========================= */
 cmd('unlink', 'Remove a user\'s Roblox link', P.ManageRoles, [U], async (i) => {
   const u = i.options.getUser('user');
@@ -1014,6 +1082,22 @@ const handlers = {
     if (what === 'close') return say(i, 'Close this ticket?', 'warn', row(btn('Confirm close', 'tk:confirm', { style: ButtonStyle.Danger })));
     return closeTicket(i);
   },
+  async rec(i, [id]) {
+    const r = db.records[id];
+    if (!r || r.revokedBy) return say(i, 'This record is already revoked or unknown.', 'warn');
+    if (!i.memberPermissions.has(P.ManageRoles)) return say(i, 'You need Manage Roles to revoke.', 'lock');
+    await i.deferUpdate();
+    const m = await guard(i, { id: r.user });
+    if (m) {
+      const usable = (x) => i.guild.roles.cache.get(x)?.editable;
+      if (r.added && usable(r.added)) await m.roles.remove(r.added);
+      const back = r.removed.filter(usable);
+      if (back.length) await m.roles.add(back);
+    }
+    r.revokedBy = i.user.id; save();
+    await i.editReply(recordView(r));
+    await log(i.guild, `${E('cross')} <@${i.user.id}> revoked ${r.kind} \`${r.id}\`.`);
+  },
   async gw(i) {
     const g = db.giveaways[i.message.id];
     if (!g || g.ended) return say(i, 'This giveaway has ended.', 'warn');
@@ -1064,6 +1148,14 @@ async function onModal(i) {
 }
 
 /* ========================= CLIENT ========================= */
+/* Which account owns this bot, and does Discord see 2FA on it? */
+async function twoFactorReport() {
+  const app = await client.application.fetch();
+  const owner = app.owner?.members ? app.owner.members.get(app.owner.ownerId)?.user : app.owner;
+  const me = await client.user.fetch(true);
+  const on = client.user.mfaEnabled ?? me.mfaEnabled;
+  return `Bot owner: ${owner?.tag || 'unknown'} (${owner?.id || '?'})${app.owner?.members ? ' (team owner)' : ''}. 2FA seen by Discord: ${on === true ? 'ON' : on === false ? 'OFF' : 'unknown'}.`;
+}
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.DirectMessages],
@@ -1087,8 +1179,11 @@ client.on(Events.InteractionCreate, async (i) => {
     }
   } catch (e) {
     console.error(e);
-    const msg = e.code ? 'Discord refused that. Check my permissions and role position.' : e.message;
-    if (i.isRepliable()) await say(i, clean(msg).slice(0, 300), 'warn').catch(() => {});
+    let msg = e.rawError ? `Discord error ${e.code}: ${e.message}` : e.message;
+    if (e.code === 60003) msg += `\nThe server requires 2FA on the bot owner's account. ${await twoFactorReport().catch(() => '')}`;
+    // A deleted or re-uploaded emoji breaks every message that uses it: fetch them again
+    if (/emoji/i.test(e.message) && !cooling('emoji-reload', 60)) await loadEmojis(client).catch(console.error);
+    if (i.isRepliable()) await say(i, clean(msg).slice(0, 900), 'warn').catch(() => {});
   }
 });
 
@@ -1151,7 +1246,10 @@ client.on(Events.MessageCreate, async (m) => {
     try { await target.send({ content: emojify(dm[2]).slice(0, 2000) || undefined, files }); } catch { return void await note('Their DMs are closed.'); }
     await log(m.guild, `${E('chat')} <@${m.author.id}> DMed <@${target.id}>:\n${clean(dm[2])}`);
     await m.react(emojiIds.check || '✅').catch(() => {});
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    console.error(e);
+    await m.channel.send(card(clean(`Error ${e.code || ''}: ${e.message}`).slice(0, 900))).catch(() => {});
+  }
 });
 
 /* Posts the welcome message. Throws a readable reason if it cannot. */
@@ -1213,6 +1311,7 @@ client.once(Events.ClientReady, async () => {
   setInterval(rotateStatus, Math.max(15, num('STATUS_INTERVAL', 30)) * 1000);
   setInterval(tick, 10000);
   console.log(`Ready as ${client.user.tag}: ${commands.size} slash commands, ${LINES} lines.`);
+  twoFactorReport().then(console.log).catch((e) => console.warn('2FA check:', e.message));
 });
 client.on(Events.Error, (e) => console.error(e));
 process.on('unhandledRejection', (e) => console.error('Unhandled:', e));
@@ -1224,4 +1323,4 @@ if (require.main === module) {
   }
   client.login(env('DISCORD_TOKEN'));
 }
-module.exports = { portfolioCover, emojify, PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
+module.exports = { recordView, portfolioCover, emojify, PANELS, commands, modals, giveawayView, suggestionView, ICONS, iconPng, emojiIds, art };
